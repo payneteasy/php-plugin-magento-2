@@ -507,7 +507,14 @@ class PaynetEasy extends AbstractMethod
             $response['attempt-paynet-order-id'] = $paynet_order_id;
 
             if (trim($response['status']) == 'approved') {
-                return $response;
+                if ($this->isAmountAndCurrencyOfOrder($response, $order)) {
+                    return $response;
+                }
+
+                // An approval for another amount or currency does not pay the order
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > approved answer does not match the order amount or currency; order id: ' . $orderId);
+                $unknown = true;
+                continue;
             }
 
             if ($processing === null && trim($response['status']) == 'processing') {
@@ -539,6 +546,34 @@ class PaynetEasy extends AbstractMethod
         $base .= $requestFields['orderid'];
 
         return $this->signString($base, $merchantControl);
+    }
+
+    /**
+     * True if the amount and the currency of the gateway answer are the amount
+     * and the currency of the order. A missing field does not match.
+     *
+     * @param array $response Gateway answer
+     * @param Order $order Order object
+     * @return bool
+     */
+    private function isAmountAndCurrencyOfOrder($response, $order)
+    {
+        if (!isset($response['amount'], $response['currency'])) {
+            return false;
+        }
+
+        $orderCurrency = strtoupper(trim((string) $order->getOrderCurrencyCode()));
+        $answerCurrency = strtoupper(trim((string) $response['currency']));
+        if ($orderCurrency === '' || $orderCurrency !== $answerCurrency) {
+            return false;
+        }
+
+        if (!is_numeric(trim((string) $response['amount']))) {
+            return false;
+        }
+
+        // Amounts are compared in the currency units with two decimals
+        return round((float) $response['amount'], 2) === round((float) $order->getGrandTotal(), 2);
     }
 
 

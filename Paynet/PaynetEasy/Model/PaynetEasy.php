@@ -503,6 +503,13 @@ class PaynetEasy extends AbstractMethod
                 continue;
             }
 
+            // The gateway answers for any id: an answer about another payment or order is not used
+            if ((isset($response['paynet-order-id']) && trim((string) $response['paynet-order-id']) !== (string) $paynet_order_id)
+                || (isset($response['merchant-order-id']) && trim((string) $response['merchant-order-id']) !== (string) $orderId)) {
+                $unknown = true;
+                continue;
+            }
+
             // The attempt this answer belongs to
             $response['attempt-paynet-order-id'] = $paynet_order_id;
 
@@ -572,8 +579,8 @@ class PaynetEasy extends AbstractMethod
             return false;
         }
 
-        // Amounts are compared in the currency units with two decimals
-        return round((float) $response['amount'], 2) === round((float) $order->getGrandTotal(), 2);
+        // Amounts are compared in cents
+        return (int) round((float) $response['amount'] * 100) === (int) round((float) $order->getGrandTotal() * 100);
     }
 
 

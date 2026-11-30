@@ -11,14 +11,14 @@ class ComposerStaticInit71a8cdc280c207e6e79601a948d52808
     );
 
     public static $prefixLengthsPsr4 = array (
-        'V' => 
+        'P' => 
         array (
-            'Vtb\\VtbPay\\' => 11,
+            'Paynet\\PaynetEasy\\' => 18,
         ),
     );
 
     public static $prefixDirsPsr4 = array (
-        'Vtb\\VtbPay\\' => 
+        'Paynet\\PaynetEasy\\' => 
         array (
             0 => __DIR__ . '/../..' . '/',
         ),

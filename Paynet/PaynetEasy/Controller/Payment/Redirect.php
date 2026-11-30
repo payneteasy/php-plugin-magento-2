@@ -194,9 +194,9 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             // No sale was created at the gateway, the order cannot be paid: cancel it,
             // so the stock is released. An order with a started sale is left as it is.
             try {
-                // Only an order that waits for payment is canceled, and only once
+                // Only an unpaid order that waits for payment (new or pending payment) is canceled
                 if (!$saleStarted
-                    && $order->getState() === Order::STATE_PENDING_PAYMENT
+                    && in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
                     && (float) $order->getTotalPaid() <= 0
                     && $order->canCancel()
                 ) {

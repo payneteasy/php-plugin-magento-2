@@ -150,6 +150,26 @@ class PaynetEasy extends AbstractMethod
 
 
     /**
+     * The control key as stored in the settings: encrypted by the settings form
+     * since 1.1.10, as plain text when it was saved by an earlier version.
+     *
+     * @param mixed $stored Stored value
+     * @return string
+     */
+    public static function readControlKey($stored): string
+    {
+        $stored = trim((string) $stored);
+        // Magento keeps encrypted values as "<key version>:<cipher version>:<data>"
+        if (preg_match('/^\d+:\d+:/', $stored)) {
+            $encryptor = \Magento\Framework\App\ObjectManager::getInstance()
+                ->get(\Magento\Framework\Encryption\EncryptorInterface::class);
+            return trim((string) $encryptor->decrypt($stored));
+        }
+
+        return $stored;
+    }
+
+    /**
      * setPaynetApi() initializes the PaynetApi object with configuration data.
      *
      * @param ScopeConfigInterface $scopeConfig Scope configuration object
@@ -167,11 +187,12 @@ class PaynetEasy extends AbstractMethod
         $arFieldsData = [];
         
         foreach ($arFields as $arField) {
-            $arFieldsData[$arField] = trim($scopeConfig->getValue(
+            $arFieldsData[$arField] = trim((string) $scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_' . $arField,
                 ScopeConfigInterface::SCOPE_TYPE_DEFAULT
             ));
         }
+        $arFieldsData['control_key'] = self::readControlKey($arFieldsData['control_key']);
 
         $this->paynetApi = new PaynetApi(
             $arFieldsData['merchant_login'],
@@ -224,10 +245,10 @@ class PaynetEasy extends AbstractMethod
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
         );
 
-        $payment_payneteasy_control_key = $this->_scopeConfig->getValue(
+        $payment_payneteasy_control_key = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
-        );
+        ));
 
         $action_url = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_live_url',
@@ -398,10 +419,10 @@ class PaynetEasy extends AbstractMethod
      */
     public function getReturnKey($order)
     {
-        $controlKey = (string)$this->_scopeConfig->getValue(
+        $controlKey = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
-        );
+        ));
 
         return hash_hmac('sha256', 'return|' . $order->getId() . '|' . $order->getProtectCode(), $controlKey);
     }
@@ -457,10 +478,10 @@ class PaynetEasy extends AbstractMethod
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_payment_method',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
         );
-        $payment_payneteasy_control_key = $this->_scopeConfig->getValue(
+        $payment_payneteasy_control_key = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
-        );
+        ));
         $action_url = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_live_url',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
@@ -504,8 +525,9 @@ class PaynetEasy extends AbstractMethod
             }
 
             // The gateway answers for any id: an answer about another payment or order is not used
-            if ((isset($response['paynet-order-id']) && trim((string) $response['paynet-order-id']) !== (string) $paynet_order_id)
-                || (isset($response['merchant-order-id']) && trim((string) $response['merchant-order-id']) !== (string) $orderId)) {
+            // (an answer without these fields is not used either)
+            if (trim((string) ($response['paynet-order-id'] ?? '')) !== (string) $paynet_order_id
+                || trim((string) ($response['merchant-order-id'] ?? '')) !== (string) $orderId) {
                 $unknown = true;
                 continue;
             }

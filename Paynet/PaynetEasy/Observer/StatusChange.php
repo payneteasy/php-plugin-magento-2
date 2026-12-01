@@ -56,11 +56,12 @@ class StatusChange implements ObserverInterface
         $arFieldsData = [];
 
         foreach ($arFields as $arField) {
-            $arFieldsData[$arField] = trim($scopeConfig->getValue(
+            $arFieldsData[$arField] = trim((string) $scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_' . $arField,
                 ScopeConfigInterface::SCOPE_TYPE_DEFAULT
             ));
         }
+        $arFieldsData['control_key'] = \Paynet\PaynetEasy\Model\PaynetEasy::readControlKey($arFieldsData['control_key']);
 
         $this->paynetApi = new PaynetApi(
             $arFieldsData['merchant_login'],
@@ -87,10 +88,10 @@ class StatusChange implements ObserverInterface
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
         );
 
-        $payment_payneteasy_control_key = $this->_scopeConfig->getValue(
+        $payment_payneteasy_control_key = \Paynet\PaynetEasy\Model\PaynetEasy::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
             ScopeConfigInterface::SCOPE_TYPE_DEFAULT
-        );
+        ));
 
         $payment_payneteasy_cancel_status = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_cancel_status',

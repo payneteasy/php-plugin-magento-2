@@ -36,8 +36,9 @@
                     <validate>required-entry</validate>
                     <comment>Merchant's client ID is required to call the API</comment>
                 </field>
-                <field id="payment_payneteasy_control_key" translate="label" type="text" sortOrder="8" showInDefault="1" showInWebsite="1" showInStore="0" canRestore="1">
+                <field id="payment_payneteasy_control_key" translate="label" type="obscure" sortOrder="8" showInDefault="1" showInWebsite="1" showInStore="0" canRestore="1">
                     <label>Control Key *</label>
+                    <backend_model>Magento\Config\Model\Config\Backend\Encrypted</backend_model>
                     <validate>required-entry</validate>
                     <comment>Merchant's secret key is required to call the API</comment>
                 </field>

@@ -41,10 +41,7 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
      */
     public function validateForCsrf(RequestInterface $request): ?bool
     {
-        if ($request->getParam('form_key') === null) {
-            return true;
-        }
-
+        // Every POST that starts a payment needs a valid form key
         return $this->_objectManager->get(FormKeyValidator::class)->validate($request);
     }
 
@@ -197,7 +194,12 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             // No sale was created at the gateway, the order cannot be paid: cancel it,
             // so the stock is released. An order with a started sale is left as it is.
             try {
-                if (!$saleStarted && $order->canCancel()) {
+                // Only an unpaid order that waits for payment (new or pending payment) is canceled
+                if (!$saleStarted
+                    && in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
+                    && (float) $order->getTotalPaid() <= 0
+                    && $order->canCancel()
+                ) {
                     $order->cancel();
                     $order->addCommentToStatusHistory(__('PaynetEasy: the payment request was not accepted.'));
                     $this->orderRepository->save($order);

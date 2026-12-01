@@ -186,7 +186,10 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             ]);
 
             if (in_array($status, ['declined', 'error', 'filtered'], true)) {
-                $this->cancelDeclinedOrder($order);
+                // Only the customer of the order may cancel it: other requests change nothing
+                if ($isCustomer) {
+                    $this->cancelDeclinedOrder($order);
+                }
                 throw new LocalizedException(__('Payment status is not Approved.'));
             } elseif ($status == 'approved') {
                 if (!$alreadyPaid && $order->getState() === Order::STATE_CANCELED) {
@@ -353,6 +356,8 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
      */
     private function cancelDeclinedOrder($order)
     {
+        // Only an unpaid order that waits for payment is canceled, and only once:
+        // an approved, paid or already canceled order is never canceled here
         if ($order->getState() !== Order::STATE_PENDING_PAYMENT || (float) $order->getTotalPaid() > 0) {
             return;
         }

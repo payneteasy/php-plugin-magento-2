@@ -54,7 +54,15 @@ class Handler extends Base
         DirectoryList $dir
     ) {
         $ds = DIRECTORY_SEPARATOR;
-        $this->filePath = $dir->getPath('log') . $ds . 'payneteasy.log';
+        // One file per day; files older than 30 days are removed now and then
+        $this->filePath = $dir->getPath('log') . $ds . 'payneteasy-' . date('Y-m-d') . '.log';
+        if (mt_rand(1, 50) === 1) {
+            foreach ((array) glob($dir->getPath('log') . $ds . 'payneteasy*.log') as $old) {
+                if (is_file($old) && filemtime($old) < time() - 30 * 86400) {
+                    @unlink($old);
+                }
+            }
+        }
 
         parent::__construct($filesystem, $this->filePath);
     }

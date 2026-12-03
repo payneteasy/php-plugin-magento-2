@@ -86,6 +86,39 @@ class OrderLock
     }
 
     /**
+     * Requests that may ask the gateway, per client address and period (seconds)
+     */
+    const CLIENT_LIMIT = 60;
+    const CLIENT_PERIOD = 600;
+
+    /**
+     * Counts a gateway request caused by the client address. There is no limit per
+     * order for it: an outsider must not block the customer of the order.
+     *
+     * @return bool False if the address has used up its limit
+     */
+    public function allowClientRequest()
+    {
+        $cache = ObjectManager::getInstance()->get(CacheInterface::class);
+        $key = 'payneteasy_client_' . hash('sha256', (string) ($_SERVER['REMOTE_ADDR'] ?? ''));
+        $now = time();
+
+        $data = json_decode((string) $cache->load($key), true);
+        if (!is_array($data) || !isset($data['start'], $data['count']) || $now - (int) $data['start'] >= self::CLIENT_PERIOD) {
+            $data = ['start' => $now, 'count' => 0];
+        }
+
+        if ((int) $data['count'] >= self::CLIENT_LIMIT) {
+            return false;
+        }
+
+        $data['count'] = (int) $data['count'] + 1;
+        $cache->save(json_encode($data), $key, [], self::CLIENT_PERIOD);
+
+        return true;
+    }
+
+    /**
      * @return \Magento\Framework\DB\Adapter\AdapterInterface
      */
     private function getConnection()

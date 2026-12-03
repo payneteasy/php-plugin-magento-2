@@ -15,7 +15,7 @@
                 <payment_payneteasy_test_mode>0</payment_payneteasy_test_mode>
                 <payment_payneteasy_merchant_login></payment_payneteasy_merchant_login>
                 <debug>0</debug>
-                <payment_payneteasy_logging>1</payment_payneteasy_logging>
+                <payment_payneteasy_logging>0</payment_payneteasy_logging>
                 <order_status>pending</order_status>
                 <sort_order>1</sort_order>
                 <is_gateway>1</is_gateway>

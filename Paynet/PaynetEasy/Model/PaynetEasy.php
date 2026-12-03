@@ -174,8 +174,9 @@ class PaynetEasy extends AbstractMethod
      *
      * @param ScopeConfigInterface $scopeConfig Scope configuration object
      */
-    protected function setPaynetApi($scopeConfig)
+    protected function setPaynetApi($scopeConfig, $storeId = null)
     {
+        // The settings of the store of the order (website and store values override the default)
         $arFields = [
             'endpoint_id',
             'control_key',
@@ -189,7 +190,7 @@ class PaynetEasy extends AbstractMethod
         foreach ($arFields as $arField) {
             $arFieldsData[$arField] = trim((string) $scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_' . $arField,
-                ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             ));
         }
         $arFieldsData['control_key'] = self::readControlKey($arFieldsData['control_key']);
@@ -231,34 +232,36 @@ class PaynetEasy extends AbstractMethod
     public function getCheckoutRedirect($order)
     {
         $orderId = $order->getId();
+        $storeId = $order->getStoreId();
+        $this->setPaynetApi($this->_scopeConfig, $storeId);
 
         $payment_payneteasy_test_mode = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_test_mode',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_endpoint_id = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_endpoint_id',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_payment_method = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_payment_method',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         $payment_payneteasy_control_key = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         ));
 
         $action_url = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_live_url',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         if ($payment_payneteasy_test_mode == true)
             $action_url = $this->_scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_sandbox_url',
-                ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             );
 
         $email = $order->getCustomerEmail();
@@ -333,19 +336,20 @@ class PaynetEasy extends AbstractMethod
             $response = [];
         }
 
+        // Only the fields of the answer that say what happened: no customer or card data
         $this->paynetEasyLogger->log($this, 'debug', __FUNCTION__ . ' > getOrderLink', [
             'arguments' => [
                 'orderId' => $orderId,
-                'email' => $email,
                 'time' => time(),
                 'total' => $order->getGrandTotal()
             ],
-            'response' => $response
+            'response' => self::logFields($response)
         ]);
         $_resources = \Magento\Framework\App\ObjectManager::getInstance()
             ->get('Magento\Framework\App\ResourceConnection');
         $connection= $_resources->getConnection();
-        $tableName = $connection->getTableName('payneteasy_payments');
+        // The resource adds the table prefix of the shop; the connection does not
+        $tableName = $_resources->getTableName('payneteasy_payments');
         // The gateway did not accept the sale: nothing to remember, the order is not paid this way
         if (empty($response['paynet-order-id'])) {
             throw new LocalizedException(__('The payment could not be started. Please try again or use another payment method.'));
@@ -375,7 +379,8 @@ class PaynetEasy extends AbstractMethod
         $base = '';
         $base .= $endpointId;
         $base .= $data['client_orderid'];
-        $base .= $data['amount'] * 100;
+        // The amount in minor units as an integer
+        $base .= (int) round((float) $data['amount'] * 100);
         $base .= $data['email'];
 
         return $this->signString($base, $merchantControl);
@@ -419,12 +424,51 @@ class PaynetEasy extends AbstractMethod
      */
     public function getReturnKey($order)
     {
+        $storeId = $order->getStoreId();
         $controlKey = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         ));
 
         return hash_hmac('sha256', 'return|' . $order->getId() . '|' . $order->getProtectCode(), $controlKey);
+    }
+
+    /**
+     * The fields of a gateway answer that go to the log: what happened, without
+     * the customer, card holder, card or 3-D Secure page data of the answer.
+     *
+     * @param mixed $response Gateway answer
+     * @return array
+     */
+    public static function logFields($response): array
+    {
+        $fields = ['type', 'status', 'transaction-type', 'paynet-order-id', 'merchant-order-id', 'serial-number', 'amount', 'currency', 'error-code', 'error-message'];
+
+        return is_array($response) ? array_intersect_key($response, array_flip($fields)) : [];
+    }
+
+    /**
+     * TRUE for a gateway notification of the order signed with the merchant key:
+     * sha1(status + orderid + client_orderid + key).
+     *
+     * @param Order $order Order object
+     * @param array $params Request parameters
+     * @return bool
+     */
+    public function isSignedCallback($order, array $params): bool
+    {
+        $field = function ($name) use ($params) {
+            return isset($params[$name]) && is_scalar($params[$name]) ? trim((string) $params[$name]) : '';
+        };
+        $storeId = $order->getStoreId();
+        $key = self::readControlKey($this->_scopeConfig->getValue(
+            self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
+        ));
+
+        return $key !== '' && $field('status') !== '' && $field('orderid') !== ''
+            && $field('client_orderid') === (string) $order->getId()
+            && hash_equals(sha1($field('status') . $field('orderid') . $field('client_orderid') . $key), strtolower($field('control')));
     }
 
     /**
@@ -438,7 +482,7 @@ class PaynetEasy extends AbstractMethod
         $_resources = \Magento\Framework\App\ObjectManager::getInstance()
             ->get('Magento\Framework\App\ResourceConnection');
         $connection= $_resources->getConnection();
-        $tableName = $connection->getTableName('payneteasy_payments');
+        $tableName = $_resources->getTableName('payneteasy_payments');
 
         return array_map('strval', $connection->fetchCol(
             'SELECT paynet_order_id FROM ' . $tableName . ' WHERE merchant_order_id = ? ORDER BY id DESC LIMIT ' . self::MAX_ATTEMPTS,
@@ -462,35 +506,37 @@ class PaynetEasy extends AbstractMethod
     public function getPaymentStatus($order)
     {
         $orderId = $order->getId();
+        $storeId = $order->getStoreId();
+        $this->setPaynetApi($this->_scopeConfig, $storeId);
         $payment_payneteasy_merchant_login = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_merchant_login',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_endpoint_id = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_endpoint_id',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_test_mode = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_test_mode',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_payment_method = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_payment_method',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_control_key = self::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         ));
         $action_url = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_live_url',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         if ($payment_payneteasy_test_mode == true)
             $action_url = $this->_scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_sandbox_url',
-                ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             );
 
         // An order may have several payment attempts. They are asked newest first:
@@ -516,7 +562,7 @@ class PaynetEasy extends AbstractMethod
                     'client_orderid' => $orderId,
                     'status' => $response['status'] ?? ''
                 ],
-                'response' => $response
+                'response' => self::logFields($response)
             ]);
 
             if (!isset($response['status'])) {

@@ -43,7 +43,7 @@ class StatusChange implements ObserverInterface
         $this->setPaynetApi($scopeConfig);
     }
 
-    protected function setPaynetApi($scopeConfig)
+    protected function setPaynetApi($scopeConfig, $storeId = null)
     {
         $arFields = [
             'endpoint_id',
@@ -58,7 +58,7 @@ class StatusChange implements ObserverInterface
         foreach ($arFields as $arField) {
             $arFieldsData[$arField] = trim((string) $scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_' . $arField,
-                ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             ));
         }
         $arFieldsData['control_key'] = \Paynet\PaynetEasy\Model\PaynetEasy::readControlKey($arFieldsData['control_key']);
@@ -75,50 +75,68 @@ class StatusChange implements ObserverInterface
     public function execute(Observer $observer)
     {
         $order = $observer->getEvent()->getOrder();
+        if (!$order instanceof \Magento\Framework\Model\AbstractModel) {
+            return;
+        }
+        // The settings of the store of the order
+        $storeId = $order->getStoreId();
+        $this->setPaynetApi($this->_scopeConfig, $storeId);
+
         $payment_payneteasy_test_mode = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_test_mode',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_endpoint_id = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_endpoint_id',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
         $payment_payneteasy_payment_method = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_payment_method',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         $payment_payneteasy_control_key = \Paynet\PaynetEasy\Model\PaynetEasy::readControlKey($this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_control_key',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         ));
 
         $payment_payneteasy_cancel_status = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_cancel_status',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         $payment_payneteasy_merchant_login = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_merchant_login',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         $action_url = $this->_scopeConfig->getValue(
             self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_live_url',
-            ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+            \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
         );
 
         if ($payment_payneteasy_test_mode == true)
             $action_url = $this->_scopeConfig->getValue(
                 self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_sandbox_url',
-                ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             );
 
         if ($order instanceof \Magento\Framework\Model\AbstractModel) {
             $payment = $order->getPayment();
             $payneteasy = $payment->getMethodInstance();
 
-            if($order->getState() == $payment_payneteasy_cancel_status && $payneteasy->getCode() == PaynetEasy::PAYMENT_METHOD_PAYNETEASY_CODE
+            // The refund is sent when the order is moved to the status chosen for it.
+            // The status of a paid order is never that status: a paid order would be
+            // refunded as soon as it is saved.
+            $paidStatus = (string) $this->_scopeConfig->getValue(
+                self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_transaction_end_status',
+                \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
+            );
+            $refundStatus = (string) $payment_payneteasy_cancel_status;
+            if ($refundStatus !== '' && $refundStatus !== $paidStatus
+                && !in_array($refundStatus, ['pending', 'pending_payment', 'processing'], true)
+                && (string) $order->getStatus() === $refundStatus && $order->dataHasChangedFor('status')
+                && $payneteasy->getCode() == PaynetEasy::PAYMENT_METHOD_PAYNETEASY_CODE
                 && !$payment->getAdditionalInformation('payneteasy_return_sent')) {
 
                 $_resources = \Magento\Framework\App\ObjectManager::getInstance()
@@ -128,7 +146,7 @@ class StatusChange implements ObserverInterface
                 // orders paid before this was remembered use their latest attempt
                 $paynet_order_id = (string) $payment->getAdditionalInformation('payneteasy_paid_order_id');
                 if ($paynet_order_id === '') {
-                    $paynet_order_id = (string) $connection->fetchOne('SELECT paynet_order_id FROM payneteasy_payments WHERE merchant_order_id = ? ORDER BY id DESC LIMIT 1', [(int) $order->getId()]);
+                    $paynet_order_id = (string) $connection->fetchOne('SELECT paynet_order_id FROM ' . $_resources->getTableName('payneteasy_payments') . ' WHERE merchant_order_id = ? ORDER BY id DESC LIMIT 1', [(int) $order->getId()]);
                 }
 
                 // Refund what the customer paid, in the order currency (as charged)
@@ -229,7 +247,7 @@ class StatusChange implements ObserverInterface
         $base = '';
         $base .= $endpointId;
         $base .= $requestFields['client_orderid'];
-        $base .= $requestFields['amount'] * 100;
+        $base .= (int) round((float) $requestFields['amount'] * 100);
         $base .= $requestFields['email'];
 
         return $this->signString($base, $merchantControl);

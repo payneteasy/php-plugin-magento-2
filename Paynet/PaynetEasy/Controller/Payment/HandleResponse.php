@@ -172,6 +172,12 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             } elseif (!$locked || !$orderLock->allowStatusRequest($orderId)) {
                 // Too many requests for this order: the gateway is asked later
                 $response = ['status' => 'processing'];
+            } elseif (!$isCustomer && !$payneteasy->isSignedCallback($order, $this->getRequest()->getParams())
+                && !$orderLock->allowClientRequest()) {
+                // Anyone can open this address: a request that is neither from the customer
+                // of the order nor a signed gateway notification asks the gateway only within
+                // a limit per client address
+                $response = ['status' => 'processing'];
             } else {
                 $response = $payneteasy->getPaymentStatus($order);
             }
@@ -207,7 +213,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
 
                 $endStatus = $this->scopeConfig->getValue(
                     PaynetEasy::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_transaction_end_status',
-                    ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                    \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $order->getStoreId()
                 );
                 // Mark the order paid once: a repeated return or callback, or an
                 // order already closed, is left unchanged.
@@ -245,7 +251,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             } elseif ($isCustomer) {
                 $payment_payneteasy_three_d_secure = $this->scopeConfig->getValue(
                     PaynetEasy::PAYMENT_METHOD_PAYNETEASY_XML_PATH . 'payment_payneteasy_three_d_secure',
-                    ScopeConfigInterface::SCOPE_TYPE_DEFAULT
+                    \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $order->getStoreId()
                 );
 
                 if ($payment_payneteasy_three_d_secure == true && isset($response['html']) && trim((string) $response['html']) !== '') {

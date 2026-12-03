@@ -3,7 +3,7 @@
     <default>
         <payment>
             <paynet_payneteasy>
-                <active>1</active>
+                <active>0</active>
                 <model>Paynet\PaynetEasy\Model\PaynetEasy</model>
                 <title>Payment system PAYNET</title>
                 <instructions>Credit Card Payment</instructions>

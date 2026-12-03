@@ -162,6 +162,11 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
 
             $isCustomer = $this->isCustomerOfOrder($order, $payneteasy);
 
+            // A signed notification may bring the gateway id of a card sale whose answer was lost
+            if ($locked) {
+                $payneteasy->adoptCallbackAttempt($order, $this->getRequest()->getParams());
+            }
+
             $alreadyPaid = (float) $order->getTotalPaid() >= (float) $order->getGrandTotal() - 0.0001;
 
             if ($alreadyPaid) {
@@ -224,7 +229,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                     $order->setTotalPaid($order->getGrandTotal());
                     $order->setBaseTotalPaid($order->getBaseGrandTotal());
                     $order->setState(Order::STATE_COMPLETE)
-                        ->setStatus($endStatus);
+                        ->setStatus($endStatus ?: Order::STATE_COMPLETE);
 
                     // The paid attempt: a refund is sent for it
                     if (!empty($response['attempt-paynet-order-id'])) {

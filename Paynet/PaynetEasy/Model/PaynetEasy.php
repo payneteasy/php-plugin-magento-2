@@ -45,9 +45,10 @@ class PaynetEasy extends AbstractMethod
     protected $_canAuthorize = true;
     protected $_canCapture = true;
     protected $_canRefund = true;
-    protected $_canUseInternal = true;
+    // The payment starts only in the checkout of the storefront
+    protected $_canUseInternal = false;
     protected $_canUseCheckout = true;
-    protected $_canUseForMultishipping = true;
+    protected $_canUseForMultishipping = false;
     protected $_isInitializeNeeded = true;
 
     /**
@@ -210,9 +211,9 @@ class PaynetEasy extends AbstractMethod
      *
      * @param string $paymentAction Payment action string
      * @param \Magento\Framework\DataObject $stateObject State object
-     * @return PaymentMethod Returns this class instance.
+     * @return $this
      */
-    public function initialize($paymentAction, $stateObject): PaymentMethod
+    public function initialize($paymentAction, $stateObject)
     {
         $stateObject->setStatus('new');
         $stateObject->setState(Order::STATE_PENDING_PAYMENT);
@@ -325,13 +326,29 @@ class PaynetEasy extends AbstractMethod
                 $payment_payneteasy_endpoint_id
             );
         } elseif ($payment_payneteasy_payment_method == 'direct') {
-            $response = $this->paynetApi->saleDirect(
-                $data,
-                $payment_payneteasy_payment_method,
-                $payment_payneteasy_test_mode,
-                $action_url,
-                $payment_payneteasy_endpoint_id
-            );
+            try {
+                $response = $this->paynetApi->saleDirect(
+                    $data,
+                    $payment_payneteasy_payment_method,
+                    $payment_payneteasy_test_mode,
+                    $action_url,
+                    $payment_payneteasy_endpoint_id
+                );
+            } catch (\Throwable $e) {
+                // No answer to the card sale: the card may have been charged. The attempt is
+                // kept without a gateway id, so no new sale is sent and the order is not
+                // canceled; a signed gateway notification can still bring the id.
+                $_resources = \Magento\Framework\App\ObjectManager::getInstance()
+                    ->get('Magento\Framework\App\ResourceConnection');
+                $_resources->getConnection()->insert($_resources->getTableName('payneteasy_payments'), [
+                    'paynet_order_id' => 0,
+                    'merchant_order_id' => (int) $orderId,
+                ]);
+                $payment->setAdditionalInformation('payneteasy_unknown_result', 1);
+                $payment->save();
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > no answer to the sale, the result is not known; order id: ' . $orderId . '; ' . $e->getMessage());
+                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+            }
         } else {
             $response = [];
         }
@@ -472,6 +489,53 @@ class PaynetEasy extends AbstractMethod
     }
 
     /**
+     * Takes the gateway id from a signed gateway notification for a card sale of the
+     * order whose answer was lost, after a status request confirms the id belongs to it.
+     *
+     * @param Order $order Order object
+     * @param array $params Request parameters
+     * @return void
+     */
+    public function adoptCallbackAttempt($order, array $params)
+    {
+        $paynetOrderId = isset($params['orderid']) && is_scalar($params['orderid']) ? trim((string) $params['orderid']) : '';
+        if (!preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) || !$this->isSignedCallback($order, $params)) {
+            return;
+        }
+
+        $_resources = \Magento\Framework\App\ObjectManager::getInstance()
+            ->get('Magento\Framework\App\ResourceConnection');
+        $connection = $_resources->getConnection();
+        $table = $_resources->getTableName('payneteasy_payments');
+        $marker = $connection->fetchOne('SELECT id FROM ' . $table . ' WHERE merchant_order_id = ? AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', [(int) $order->getId()]);
+        $known = $connection->fetchOne('SELECT id FROM ' . $table . ' WHERE merchant_order_id = ? AND paynet_order_id = ? LIMIT 1', [(int) $order->getId(), $paynetOrderId]);
+        if (!$marker || $known) {
+            return;
+        }
+
+        $storeId = $order->getStoreId();
+        $this->setPaynetApi($this->_scopeConfig, $storeId);
+        $cfg = function ($field) use ($storeId) {
+            return $this->_scopeConfig->getValue(self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . $field, \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId);
+        };
+        $login = $cfg('payment_payneteasy_merchant_login');
+        $testMode = $cfg('payment_payneteasy_test_mode');
+        $data = ['login' => $login, 'client_orderid' => (string) $order->getId(), 'orderid' => $paynetOrderId];
+        $data['control'] = $this->signStatusRequest($data, $login, self::readControlKey($cfg('payment_payneteasy_control_key')));
+        $response = $this->paynetApi->status(
+            $data,
+            $cfg('payment_payneteasy_payment_method'),
+            $testMode,
+            $testMode == true ? $cfg('payment_payneteasy_sandbox_url') : $cfg('payment_payneteasy_live_url'),
+            $cfg('payment_payneteasy_endpoint_id')
+        );
+        if (trim((string) ($response['merchant-order-id'] ?? '')) === (string) $order->getId()
+            && trim((string) ($response['paynet-order-id'] ?? '')) === $paynetOrderId) {
+            $connection->update($table, ['paynet_order_id' => $paynetOrderId], ['id = ?' => (int) $marker]);
+        }
+    }
+
+    /**
      * Gateway ids of the payment attempts of the order, newest first.
      *
      * @param Order $order Order object
@@ -546,6 +610,12 @@ class PaynetEasy extends AbstractMethod
         $unknown = false;
 
         foreach ($this->getPaymentAttempts($order) as $paynet_order_id) {
+            // A card sale without an answer: there is no gateway id to ask about
+            if ($paynet_order_id === '0') {
+                $unknown = true;
+                continue;
+            }
+
             $data = [
                 'login' => $payment_payneteasy_merchant_login,
                 'client_orderid' => (string)$orderId,

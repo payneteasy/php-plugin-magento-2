@@ -196,6 +196,7 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             try {
                 // Only an unpaid order that waits for payment (new or pending payment) is canceled
                 if (!$saleStarted
+                    && !$order->getPayment()->getAdditionalInformation('payneteasy_unknown_result')
                     && in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
                     && (float) $order->getTotalPaid() <= 0
                     && $order->canCancel()

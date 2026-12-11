@@ -142,9 +142,20 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
 
         // Repeated requests for one order are handled one after another
         $orderLock = $this->_objectManager->get(OrderLock::class);
-        $locked = $orderLock->lock($orderId);
+        $locked = false;
 
         try {
+            $locked = $orderLock->lock($orderId);
+
+            // The order is read again: a request that held the lock may have changed it
+            $order = $this->orderRepository->get($orderId);
+            if (!in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
+                || (float) $order->getTotalPaid() > 0
+            ) {
+                return $this->jsonFactory->create()->setData([
+                    'url' => $this->_url->getUrl('checkout/cart'),
+                ]);
+            }
 
             /**
              * @var PaynetEasy
@@ -168,18 +179,39 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             $saleStarted = true;
             $session->setPaynetEasyStartedSale(['order_id' => (int) $orderId, 'url' => $url]);
 
-            $order->setStatus(Order::STATE_PENDING_PAYMENT);
-            $order->setState(Order::STATE_PENDING_PAYMENT);
-            $this->orderRepository->save($order);
+            // The order is read again: if a notification has paid it while the sale request was
+            // waiting, the stale copy must not write it back as unpaid
+            $fresh = $this->orderRepository->get($orderId);
+            if (in_array($fresh->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
+                && (float) $fresh->getTotalPaid() <= 0
+            ) {
+                $fresh->setStatus(Order::STATE_PENDING_PAYMENT);
+                $fresh->setState(Order::STATE_PENDING_PAYMENT);
+                $this->orderRepository->save($fresh);
+            }
 
             $result = $this->jsonFactory->create();
 
             return $result->setData([
                 'url' => $url,
             ]);
-        } catch (Exception | LocalizedException $e) {
+        } catch (\Throwable $e) {
           
-            $session->restoreQuote();
+            // The cart is given back only if no sale may have been made: with an unknown result the
+            // customer must not place the order again
+            $saleMayExist = $saleStarted || $order->getPayment()->getAdditionalInformation('payneteasy_unknown_result');
+            if (!$saleMayExist) {
+                try {
+                    $saleMayExist = (bool) array_filter($order->getPayment()->getMethodInstance()->getPaymentAttempts($order), function ($id) {
+                        return $id !== '0';
+                    });
+                } catch (\Throwable $attemptsError) {
+                    $saleMayExist = true;
+                }
+            }
+            if (!$saleMayExist) {
+                $session->restoreQuote();
+            }
             
             $this->paynetEasyLogger->log($this, 'error', sprintf(
                 __FUNCTION__ . ' > PaynetEasy Exception: %s; Order id: %s',
@@ -195,8 +227,7 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             // so the stock is released. An order with a started sale is left as it is.
             try {
                 // Only an unpaid order that waits for payment (new or pending payment) is canceled
-                if (!$saleStarted
-                    && !$order->getPayment()->getAdditionalInformation('payneteasy_unknown_result')
+                if (!$saleMayExist
                     && in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true)
                     && (float) $order->getTotalPaid() <= 0
                     && $order->canCancel()
@@ -210,9 +241,12 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             }
 
             // Only a message meant for the customer is shown, never a technical one
+            // A sale may exist: the customer is not told to try again, whatever failed afterwards
             $this->messageManager->addErrorMessage($e instanceof LocalizedException
                 ? $e->getMessage()
-                : __('The payment could not be started. Please try again or use another payment method.'));
+                : ($saleMayExist
+                    ? __('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.')
+                    : __('The payment could not be started. Please try again or use another payment method.')));
 
             // The request comes from the checkout script, which expects an address to open
             return $this->jsonFactory->create()->setData([

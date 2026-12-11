@@ -134,6 +134,9 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
 
         $orderLock = $this->_objectManager->get(OrderLock::class);
         $locked = false;
+        $signedCallback = false;
+        $finalAnswer = false;
+        $payment = null;
 
         try {
             if (empty($orderId) || !is_scalar($orderId) || !ctype_digit((string) $orderId)) {
@@ -141,11 +144,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 throw new LocalizedException(__('Order ID not found.'));
             }
 
-            // The customer return and the callback may come together:
-            // they are handled one after another
-            $locked = $orderLock->lock($orderId);
-
-            // Load the order
+            // Load the order (read only: the lock is taken after the checks of the visitor)
             $order = $this->orderRepository->get($orderId);
             if (!$order->getId()) {
                 throw new LocalizedException(__('This order does not exist.'));
@@ -161,10 +160,35 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             }
 
             $isCustomer = $this->isCustomerOfOrder($order, $payneteasy);
+            $signedCallback = !$isCustomer && $payneteasy->isSignedCallback($order, $this->getRequest()->getParams());
+
+            // Anyone can open this address: a request that is neither from the customer of the
+            // order nor a signed gateway notification is limited per client address before it
+            // waits for the lock of the order or asks the gateway
+            if (!$isCustomer && !$signedCallback && !$orderLock->allowClientRequest()) {
+                $outsider = $this->resultRedirectFactory->create();
+                $outsider->setPath('');
+
+                return $outsider;
+            }
+
+            // The customer return and the callback may come together:
+            // they are handled one after another
+            $locked = $orderLock->lock($orderId);
+
+            // The order is read again under the lock
+            $order = $this->orderRepository->get($orderId);
+            $payment = $order->getPayment();
+            $payneteasy = $payment->getMethodInstance();
 
             // A signed notification may bring the gateway id of a card sale whose answer was lost
             if ($locked) {
-                $payneteasy->adoptCallbackAttempt($order, $this->getRequest()->getParams());
+                try {
+                    $payneteasy->adoptCallbackAttempt($order, $this->getRequest()->getParams());
+                } catch (\Throwable $adoptError) {
+                    // The status of the order is asked below with what the order has
+                    $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the id of the notification was not taken; order id: ' . $orderId);
+                }
             }
 
             $alreadyPaid = (float) $order->getTotalPaid() >= (float) $order->getGrandTotal() - 0.0001;
@@ -174,14 +198,28 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 $response = ['status' => 'approved'];
             } elseif ($payment->getAdditionalInformation('payneteasy_paid_after_cancel')) {
                 throw new LocalizedException(__('The order was canceled before the payment was received. Please contact the store.'));
-            } elseif (!$locked || !$orderLock->allowStatusRequest($orderId)) {
-                // Too many requests for this order: the gateway is asked later
+            } elseif (!$locked) {
+                // Another request holds the order (a sale that waits for its answer, or a
+                // notification): a signed gateway notification is answered with an error, so the
+                // gateway repeats it; the others are asked later
+                if ($signedCallback) {
+                    $busy = $this->resultFactory->create(ResultFactory::TYPE_RAW);
+                    $busy->setHttpResponseCode(503);
+                    $busy->setContents('BUSY');
+
+                    return $busy;
+                }
                 $response = ['status' => 'processing'];
-            } elseif (!$isCustomer && !$payneteasy->isSignedCallback($order, $this->getRequest()->getParams())
-                && !$orderLock->allowClientRequest()) {
-                // Anyone can open this address: a request that is neither from the customer
-                // of the order nor a signed gateway notification asks the gateway only within
-                // a limit per client address
+            } elseif (!$orderLock->allowStatusRequest($orderId)) {
+                // Too many requests for this order: the gateway is asked later. A signed gateway
+                // notification is answered with an error, so the gateway repeats it.
+                if ($signedCallback) {
+                    $busy = $this->resultFactory->create(ResultFactory::TYPE_RAW);
+                    $busy->setHttpResponseCode(503);
+                    $busy->setContents('BUSY');
+
+                    return $busy;
+                }
                 $response = ['status' => 'processing'];
             } else {
                 $response = $payneteasy->getPaymentStatus($order);
@@ -201,6 +239,8 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 if ($isCustomer) {
                     $this->cancelDeclinedOrder($order);
                 }
+                // A final answer: the gateway notification is processed, it is not repeated
+                $finalAnswer = true;
                 throw new LocalizedException(__('Payment status is not Approved.'));
             } elseif ($status == 'approved') {
                 if (!$alreadyPaid && $order->getState() === Order::STATE_CANCELED) {
@@ -213,6 +253,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                         (string) ($response['attempt-paynet-order-id'] ?? '')
                     ))->save();
 
+                    $finalAnswer = true;
                     throw new LocalizedException(__('The order was canceled before the payment was received. Please contact the store.'));
                 }
 
@@ -269,7 +310,7 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                     $result->setContents($this->getWaitPage($payneteasy->getCustomerReturnUrl($order)));
                 }
             }
-        } catch (Exception | LocalizedException $e) {
+        } catch (\Throwable $e) {
 
             $this->paynetEasyLogger->log($this, 'error', sprintf(
                 __FUNCTION__ . ' > PaynetEasy Exception: %s; Order id: %s',
@@ -283,11 +324,26 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
 
             $result = null;
 
+            // A signed gateway notification that could not be processed is answered with an
+            // error, so the gateway repeats it
+            if ($signedCallback && !$finalAnswer) {
+                $failed = $this->resultFactory->create(ResultFactory::TYPE_RAW);
+                $failed->setHttpResponseCode(503);
+                $failed->setContents('ERROR');
+
+                return $failed;
+            }
+
             if ($isCustomer) {
-                // Only a message meant for the customer is shown, never a technical one
-                $this->messageManager->addErrorMessage(__('Payment failed.') . ' ' . ($e instanceof LocalizedException
-                    ? $e->getMessage()
-                    : __('Please try again later.')));
+                // A sale whose result is not known may have been paid: the customer is not told that it failed
+                if ($payment && $payment->getAdditionalInformation('payneteasy_unknown_result')) {
+                    $this->messageManager->addErrorMessage(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+                } else {
+                    // Only a message meant for the customer is shown, never a technical one
+                    $this->messageManager->addErrorMessage(__('Payment failed.') . ' ' . ($e instanceof LocalizedException
+                        ? $e->getMessage()
+                        : __('Please try again later.')));
+                }
 
                 $result = $this->resultRedirectFactory->create();
                 $result->setPath('checkout/cart');
@@ -296,6 +352,12 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             if ($locked) {
                 $orderLock->unlock($orderId);
             }
+        }
+
+        if ($result === null && $signedCallback) {
+            // A processed gateway notification is answered with a plain 200
+            $result = $this->resultFactory->create(ResultFactory::TYPE_RAW);
+            $result->setContents('OK');
         }
 
         if ($result === null) {

@@ -294,11 +294,12 @@ class PaynetEasy extends AbstractMethod
             'order_desc' => 'Order # ' . $orderId,
             'amount' => $order->getGrandTotal(),
             'currency' => $order->getOrderCurrencyCode()?:'',
-            'address1' => $street[0],
-            'city' => $city,
-            'zip_code' => $postcode,
+            // The limits of the gateway: a longer value is refused and the order would be canceled
+            'address1' => self::cut($street[0], 50),
+            'city' => self::cut($city, 50),
+            'zip_code' => self::cut($postcode, 10),
             'country' => $countryCode,
-            'phone'      => $phone,
+            'phone'      => self::gatewayPhone($phone),
             'email'      => $email,
             'ipaddress' => $_SERVER['REMOTE_ADDR'],
             'cvv2' => $card_data['cvv2'],
@@ -306,8 +307,8 @@ class PaynetEasy extends AbstractMethod
             'card_printed_name' => $card_data['card_printed_name'],
             'expire_month' => $card_data['expire_month'],
             'expire_year' => $card_data['expire_year'],
-            'first_name' => $order->getCustomerFirstname(),
-            'last_name'  => $order->getCustomerLastname(),
+            'first_name' => self::cut($order->getCustomerFirstname(), 50),
+            'last_name'  => self::cut($order->getCustomerLastname(), 50),
             // The customer comes back with the key of the order; the callback has none
             'redirect_success_url'      => $this->getCustomerReturnUrl($order),
             'redirect_fail_url'      => $this->getCustomerReturnUrl($order),
@@ -316,6 +317,8 @@ class PaynetEasy extends AbstractMethod
         ];
 
         $data['control'] = $this->signPaymentRequest($data, $payment_payneteasy_endpoint_id, $payment_payneteasy_control_key);
+
+        $markerId = 0;
 
         if ($payment_payneteasy_payment_method == 'form') {
             $response = $this->paynetApi->saleForm(
@@ -326,6 +329,10 @@ class PaynetEasy extends AbstractMethod
                 $payment_payneteasy_endpoint_id
             );
         } elseif ($payment_payneteasy_payment_method == 'direct') {
+            // The sale is marked before its request leaves: if the request is lost or killed while
+            // the gateway approves the payment, a signed gateway notification can still bring the id.
+            $markerId = $this->insertSaleMarker($order);
+
             try {
                 $response = $this->paynetApi->saleDirect(
                     $data,
@@ -334,34 +341,46 @@ class PaynetEasy extends AbstractMethod
                     $action_url,
                     $payment_payneteasy_endpoint_id
                 );
+            } catch (\Paynet\PaynetEasy\Gateway\Http\Client\RequestNotSentException $e) {
+                // The request never left: there is no payment, the order can be paid again
+                try {
+                    $this->removeSaleMarker($order, $markerId);
+                } catch (\Throwable $markerError) {
+                    $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the mark of the sale was not removed; order id: ' . $orderId);
+                }
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the sale request did not leave; order id: ' . $orderId . '; ' . $e->getMessage());
+                throw new LocalizedException(__('The payment could not be started. Please try again or use another payment method.'));
             } catch (\Throwable $e) {
-                // No answer to the card sale: the card may have been charged. The attempt is
-                // kept without a gateway id, so no new sale is sent and the order is not
-                // canceled; a signed gateway notification can still bring the id.
-                $_resources = \Magento\Framework\App\ObjectManager::getInstance()
-                    ->get('Magento\Framework\App\ResourceConnection');
-                $_resources->getConnection()->insert($_resources->getTableName('payneteasy_payments'), [
-                    'paynet_order_id' => 0,
-                    'merchant_order_id' => (int) $orderId,
-                ]);
-                $payment->setAdditionalInformation('payneteasy_unknown_result', 1);
-                $payment->save();
+                // No usable answer to the card sale: the card may have been charged. The marker
+                // is kept: no new sale is sent and the order is not canceled; a signed gateway
+                // notification can still bring the id.
+                try {
+                    $order->addCommentToStatusHistory(__('PaynetEasy: no answer to the card payment request. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.'));
+                    $order->save();
+                } catch (\Throwable $noteError) {
+                    // The mark is the record; the note is for the merchant only
+                }
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > no answer to the sale, the result is not known; order id: ' . $orderId . '; ' . $e->getMessage());
                 throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
             }
         } else {
+            $markerId = 0;
             $response = [];
         }
 
         // Only the fields of the answer that say what happened: no customer or card data
-        $this->paynetEasyLogger->log($this, 'debug', __FUNCTION__ . ' > getOrderLink', [
-            'arguments' => [
-                'orderId' => $orderId,
-                'time' => time(),
-                'total' => $order->getGrandTotal()
-            ],
-            'response' => self::logFields($response)
-        ]);
+        try {
+            $this->paynetEasyLogger->log($this, 'debug', __FUNCTION__ . ' > getOrderLink', [
+                'arguments' => [
+                    'orderId' => $orderId,
+                    'time' => time(),
+                    'total' => $order->getGrandTotal()
+                ],
+                'response' => self::logFields($response)
+            ]);
+        } catch (\Throwable $logError) {
+            // A log that can not be written must not lose the id of the sale
+        }
         $_resources = \Magento\Framework\App\ObjectManager::getInstance()
             ->get('Magento\Framework\App\ResourceConnection');
         $connection= $_resources->getConnection();
@@ -369,14 +388,34 @@ class PaynetEasy extends AbstractMethod
         $tableName = $_resources->getTableName('payneteasy_payments');
         // The gateway did not accept the sale: nothing to remember, the order is not paid this way
         if (empty($response['paynet-order-id'])) {
+            if ($markerId) {
+                $this->removeSaleMarker($order, $markerId);
+            }
             throw new LocalizedException(__('The payment could not be started. Please try again or use another payment method.'));
         }
-        $insertData = [
-            'paynet_order_id' => trim((string)$response['paynet-order-id']),
-            'merchant_order_id' => (int)$orderId,
-        ];
 
-        $connection->insert($tableName, $insertData);
+        if ($markerId) {
+            // The marker row gets the id of the sale; the sale is not unknown any more
+            try {
+                $connection->update($tableName, ['paynet_order_id' => trim((string)$response['paynet-order-id'])], ['id = ?' => (int) $markerId, 'paynet_order_id = ?' => 0]);
+            } catch (\Throwable $updateError) {
+                // The sale exists, its id is not saved: the result is not known, a signed notification can bring the id
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the id of the sale was not saved; order id: ' . $orderId);
+                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+            }
+            try {
+                $payment->unsAdditionalInformation('payneteasy_unknown_result');
+                $payment->save();
+            } catch (\Throwable $flagError) {
+                // The row has the id: the order is not canceled for a sale that exists
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the unknown sign was not cleared; order id: ' . $orderId);
+            }
+        } else {
+            $connection->insert($tableName, [
+                'paynet_order_id' => trim((string)$response['paynet-order-id']),
+                'merchant_order_id' => (int)$orderId,
+            ]);
+        }
 
         if (
             !isset($response['redirect-url']) ||
@@ -389,6 +428,103 @@ class PaynetEasy extends AbstractMethod
         }
 
 
+    }
+
+    /**
+     * Writes the mark of a card sale whose request is about to leave: an attempt without a
+     * gateway id and the sign "result unknown" of the payment.
+     *
+     * @param Order $order
+     * @return int Id of the marker row
+     */
+    private function insertSaleMarker($order)
+    {
+        $resources = \Magento\Framework\App\ObjectManager::getInstance()
+            ->get('Magento\Framework\App\ResourceConnection');
+        $connection = $resources->getConnection();
+        $table = $resources->getTableName('payneteasy_payments');
+        $connection->insert($table, [
+            'paynet_order_id' => 0,
+            'merchant_order_id' => (int) $order->getId(),
+        ]);
+        $markerId = (int) $connection->lastInsertId($table);
+
+        try {
+            if ($markerId <= 0) {
+                throw new \RuntimeException('The mark of the sale has no id');
+            }
+            $payment = $order->getPayment();
+            $payment->setAdditionalInformation('payneteasy_unknown_result', 1);
+            $payment->save();
+        } catch (\Throwable $e) {
+            // No sale was sent: the mark is not left behind
+            $connection->delete($table, ['merchant_order_id = ?' => (int) $order->getId(), 'paynet_order_id = ?' => 0, 'id >= ?' => max(1, $markerId)]);
+            throw new \RuntimeException('The mark of the sale was not saved');
+        }
+
+        return $markerId;
+    }
+
+    /**
+     * Removes the mark of a sale that is known not to be made.
+     *
+     * @param Order $order
+     * @param int $markerId
+     */
+    private function removeSaleMarker($order, $markerId)
+    {
+        $resources = \Magento\Framework\App\ObjectManager::getInstance()
+            ->get('Magento\Framework\App\ResourceConnection');
+        $resources->getConnection()->delete(
+            $resources->getTableName('payneteasy_payments'),
+            ['id = ?' => (int) $markerId, 'paynet_order_id = ?' => 0]
+        );
+
+        $payment = $order->getPayment();
+        $payment->unsAdditionalInformation('payneteasy_unknown_result');
+        $payment->save();
+    }
+
+    /**
+     * A value cut to the number of characters the gateway takes.
+     *
+     * @param mixed $value
+     * @param int $length
+     * @return string
+     */
+    private static function cut($value, $length)
+    {
+        if (!is_scalar($value)) {
+            return null;
+        }
+        $value = trim((string) $value);
+        $value = function_exists('mb_substr') ? mb_substr($value, 0, $length, 'UTF-8') : substr($value, 0, $length);
+
+        // An empty value is not sent at all, as before
+        return $value === '' ? null : $value;
+    }
+
+    /**
+     * The phone as the gateway takes it: digits with a leading plus, up to 15 digits.
+     *
+     * @param mixed $phone
+     * @return string
+     */
+    private static function gatewayPhone($phone)
+    {
+        if (!is_scalar($phone)) {
+            return null;
+        }
+        $phone = trim((string) $phone);
+        $digits = preg_replace('/\D+/', '', $phone);
+
+        // Not a number the gateway takes (too short or too long, an extension): left as the customer
+        // wrote it, the gateway decides
+        if (strlen($digits) < 6 || strlen($digits) > 15) {
+            return $phone === '' ? null : substr($phone, 0, 20);
+        }
+
+        return (strpos($phone, '+') === 0 ? '+' : '') . $digits;
     }
 
     private function signPaymentRequest($data, $endpointId, $merchantControl)
@@ -532,6 +668,12 @@ class PaynetEasy extends AbstractMethod
         if (trim((string) ($response['merchant-order-id'] ?? '')) === (string) $order->getId()
             && trim((string) ($response['paynet-order-id'] ?? '')) === $paynetOrderId) {
             $connection->update($table, ['paynet_order_id' => $paynetOrderId], ['id = ?' => (int) $marker]);
+            // The sale has its id now: the result is not unknown any more
+            $payment = $order->getPayment();
+            // The additional information is read first: it is loaded on the first read
+            $payment->getAdditionalInformation();
+            $payment->unsAdditionalInformation('payneteasy_unknown_result');
+            $payment->save();
         }
     }
 

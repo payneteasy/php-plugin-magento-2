@@ -123,6 +123,10 @@ class StatusChange implements ObserverInterface
 
         if ($order instanceof \Magento\Framework\Model\AbstractModel) {
             $payment = $order->getPayment();
+            // Orders of other payment methods are not touched, whatever the method of the order is
+            if (!$payment || $payment->getMethod() !== PaynetEasy::PAYMENT_METHOD_PAYNETEASY_CODE) {
+                return;
+            }
             $payneteasy = $payment->getMethodInstance();
 
             // The refund is sent when the order is moved to the status chosen for it.
@@ -133,6 +137,10 @@ class StatusChange implements ObserverInterface
                 \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId
             );
             $refundStatus = (string) $payment_payneteasy_cancel_status;
+            // A paid order gets the status complete when no other status is chosen for it
+            if ($paidStatus === '') {
+                $paidStatus = 'complete';
+            }
             if ($refundStatus !== '' && $refundStatus !== $paidStatus
                 && !in_array($refundStatus, ['pending', 'pending_payment', 'processing'], true)
                 && (string) $order->getStatus() === $refundStatus && $order->dataHasChangedFor('status')
@@ -146,7 +154,7 @@ class StatusChange implements ObserverInterface
                 // orders paid before this was remembered use their latest attempt
                 $paynet_order_id = (string) $payment->getAdditionalInformation('payneteasy_paid_order_id');
                 if ($paynet_order_id === '') {
-                    $paynet_order_id = (string) $connection->fetchOne('SELECT paynet_order_id FROM ' . $_resources->getTableName('payneteasy_payments') . ' WHERE merchant_order_id = ? ORDER BY id DESC LIMIT 1', [(int) $order->getId()]);
+                    $paynet_order_id = (string) $connection->fetchOne('SELECT paynet_order_id FROM ' . $_resources->getTableName('payneteasy_payments') . ' WHERE merchant_order_id = ? AND paynet_order_id > 0 ORDER BY id DESC LIMIT 1', [(int) $order->getId()]);
                 }
 
                 // Refund what the customer paid, in the order currency (as charged)
@@ -170,6 +178,8 @@ class StatusChange implements ObserverInterface
                 $payment->setAdditionalInformation('payneteasy_return_sent', 1);
                 $payment->save();
 
+                $notSent = false;
+                $noAnswer = false;
                 try {
                     $responceReturn = $this->paynetApi->return(
                         $data,
@@ -178,11 +188,24 @@ class StatusChange implements ObserverInterface
                         $action_url,
                         $payment_payneteasy_endpoint_id
                     );
-                } catch (\Throwable $e) {
+                } catch (\Paynet\PaynetEasy\Gateway\Http\Client\RequestNotSentException $e) {
+                    // The request never left: nothing was refunded, it can be sent again
+                    $notSent = true;
                     $responceReturn = ['type' => 'error', 'error-message' => $e->getMessage()];
+                    try {
+                        $payment->unsAdditionalInformation('payneteasy_return_sent');
+                        $payment->save();
+                    } catch (\Throwable $clearError) {
+                        // The note below tells the merchant
+                    }
+                } catch (\Throwable $e) {
+                    // The request left and there is no answer: the refund may be made
+                    $noAnswer = true;
+                    $responceReturn = [];
                 }
 
-                $refused = in_array(trim((string) ($responceReturn['type'] ?? '')), ['error', 'validation-error'], true)
+                $refused = $notSent
+                    || in_array(trim((string) ($responceReturn['type'] ?? '')), ['error', 'validation-error'], true)
                     || trim((string) ($responceReturn['status'] ?? '')) === 'error';
 
                 if (!$refused) {
@@ -214,10 +237,16 @@ class StatusChange implements ObserverInterface
 
                 // Tell the merchant what happened to the money
                 // (saved on its own: the order itself is being saved right now)
-                $order->addCommentToStatusHistory($refused
-                    ? __('PaynetEasy refused the refund of %1 %2: %3', $data['amount'], $data['currency'], trim((string) ($responceReturn['error-message'] ?? 'unknown error')))
-                    : __('PaynetEasy refund of %1 %2 requested.', $data['amount'], $data['currency']))
-                    ->save();
+                if ($notSent) {
+                    $note = __('PaynetEasy refund of %1 %2 was not sent (no connection to the gateway): nothing was refunded, the order can be moved to the status again.', $data['amount'], $data['currency']);
+                } elseif ($refused) {
+                    $note = __('PaynetEasy refused the refund of %1 %2: %3', $data['amount'], $data['currency'], trim((string) ($responceReturn['error-message'] ?? 'unknown error')));
+                } elseif ($noAnswer) {
+                    $note = __('PaynetEasy: no answer to the refund request of %1 %2. The refund may have been made: check it in the PaynetEasy merchant interface before repeating.', $data['amount'], $data['currency']);
+                } else {
+                    $note = __('PaynetEasy refund of %1 %2 requested.', $data['amount'], $data['currency']);
+                }
+                $order->addCommentToStatusHistory($note)->save();
 
                 $this->paynetEasyLogger->log($this, 'debug', __FUNCTION__ . ' > ', [
                     'arguments' => [

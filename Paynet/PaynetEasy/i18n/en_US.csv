@@ -1,1 +1,7 @@
-"",""
+"The payment could not be started. Please try again or use another payment method.","The payment could not be started. Please try again or use another payment method."
+"The payment was declined. Please try again or choose another payment method.","The payment was declined. Please try again or choose another payment method."
+"The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.","The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment."
+"The order was canceled before the payment was received. Please contact the store.","The order was canceled before the payment was received. Please contact the store."
+"Payment was successful.","Payment was successful."
+"Please wait, your payment is being processed.","Please wait, your payment is being processed."
+"Check the result","Check the result"

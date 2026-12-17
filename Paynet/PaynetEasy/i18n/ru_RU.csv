@@ -1,1 +1,7 @@
-"",""
+"The payment could not be started. Please try again or use another payment method.","Не удалось начать оплату. Попробуйте ещё раз или выберите другой способ оплаты."
+"The payment was declined. Please try again or choose another payment method.","Платёж отклонён. Попробуйте ещё раз или выберите другой способ оплаты."
+"The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.","Результат оплаты пока неизвестен. Не оплачивайте заказ повторно: обратитесь в магазин, он проверит платёж."
+"The order was canceled before the payment was received. Please contact the store.","Заказ был отменён до получения оплаты. Пожалуйста, обратитесь в магазин."
+"Payment was successful.","Оплата прошла успешно."
+"Please wait, your payment is being processed.","Подождите, платёж обрабатывается."
+"Check the result","Проверить результат"

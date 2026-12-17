@@ -136,6 +136,11 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
         $locked = false;
         $signedCallback = false;
         $finalAnswer = false;
+        // The gateway declined this payment: only then the customer may pay again
+        $declined = false;
+        // A message of the shop meant for the customer (not a technical text)
+        $customerText = null;
+        $order = null;
         $payment = null;
 
         try {
@@ -197,7 +202,10 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 // A paid order needs no request to the gateway
                 $response = ['status' => 'approved'];
             } elseif ($payment->getAdditionalInformation('payneteasy_paid_after_cancel')) {
-                throw new LocalizedException(__('The order was canceled before the payment was received. Please contact the store.'));
+                // Already noted for the merchant: a final answer, the same text for the customer
+                $finalAnswer = true;
+                $customerText = __('The order was canceled before the payment was received. Please contact the store.');
+                throw new LocalizedException($customerText);
             } elseif (!$locked) {
                 // Another request holds the order (a sale that waits for its answer, or a
                 // notification): a signed gateway notification is answered with an error, so the
@@ -241,20 +249,25 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 }
                 // A final answer: the gateway notification is processed, it is not repeated
                 $finalAnswer = true;
+                // A new payment is offered only for an order with nothing paid
+                $declined = (float) $order->getTotalPaid() <= 0;
                 throw new LocalizedException(__('Payment status is not Approved.'));
             } elseif ($status == 'approved') {
                 if (!$alreadyPaid && $order->getState() === Order::STATE_CANCELED) {
                     // The money was taken for an order that is canceled already:
                     // the merchant is told once, the customer sees no success
-                    $payment->setAdditionalInformation('payneteasy_paid_after_cancel', 1);
-                    $payment->save();
+                    // The warning for the merchant first: the mark that ends the repeats of the
+                    // notification is saved only after it
                     $order->addCommentToStatusHistory(__(
                         'PaynetEasy: the payment %1 was approved after the order had been canceled. The order is not marked as paid: check the payment and refund it.',
                         (string) ($response['attempt-paynet-order-id'] ?? '')
                     ))->save();
+                    $payment->setAdditionalInformation('payneteasy_paid_after_cancel', 1);
+                    $payment->save();
 
                     $finalAnswer = true;
-                    throw new LocalizedException(__('The order was canceled before the payment was received. Please contact the store.'));
+                    $customerText = __('The order was canceled before the payment was received. Please contact the store.');
+                    throw new LocalizedException($customerText);
                 }
 
                 $endStatus = $this->scopeConfig->getValue(
@@ -335,18 +348,24 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             }
 
             if ($isCustomer) {
-                // A sale whose result is not known may have been paid: the customer is not told that it failed
-                if ($payment && $payment->getAdditionalInformation('payneteasy_unknown_result')) {
-                    $this->messageManager->addErrorMessage(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
-                } else {
-                    // Only a message meant for the customer is shown, never a technical one
-                    $this->messageManager->addErrorMessage(__('Payment failed.') . ' ' . ($e instanceof LocalizedException
-                        ? $e->getMessage()
-                        : __('Please try again later.')));
-                }
-
                 $result = $this->resultRedirectFactory->create();
-                $result->setPath('checkout/cart');
+
+                if ($declined && !($payment && $payment->getAdditionalInformation('payneteasy_unknown_result'))) {
+                    // A decline of the gateway: the customer may pay again
+                    $this->messageManager->addErrorMessage(__('The payment was declined. Please try again or choose another payment method.'));
+                    $result->setPath('checkout/cart');
+                } else {
+                    // The result is not known (no status, an answer about another payment, a failed
+                    // request, a sale without an answer): the payment may be made. The customer is
+                    // not told that it failed and is sent to the order, not to the cart.
+                    $this->messageManager->addErrorMessage($customerText !== null
+                        ? $customerText
+                        : __('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+                    // The account view only for the account of the order, the guest form otherwise
+                    $ownAccount = $order && $this->customerSession->isLoggedIn() && $order->getCustomerId()
+                        && (int) $order->getCustomerId() === (int) $this->customerSession->getCustomerId();
+                    $result->setPath($ownAccount ? 'sales/order/view/order_id/' . $order->getId() : 'sales/guest/form/');
+                }
             }
         } finally {
             if ($locked) {

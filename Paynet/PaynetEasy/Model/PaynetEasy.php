@@ -443,10 +443,11 @@ class PaynetEasy extends AbstractMethod
             ->get('Magento\Framework\App\ResourceConnection');
         $connection = $resources->getConnection();
         $table = $resources->getTableName('payneteasy_payments');
+        // The mark keeps its time when the table has the column (setup:upgrade or added here)
         $connection->insert($table, [
             'paynet_order_id' => 0,
             'merchant_order_id' => (int) $order->getId(),
-        ]);
+        ] + (self::hasCreatedColumn() ? ['created' => time()] : []));
         $markerId = (int) $connection->lastInsertId($table);
 
         try {
@@ -674,6 +675,190 @@ class PaynetEasy extends AbstractMethod
             $payment->getAdditionalInformation();
             $payment->unsAdditionalInformation('payneteasy_unknown_result');
             $payment->save();
+        }
+    }
+
+    /**
+     * TRUE when the attempts table has the column of the mark time (added by setup:upgrade,
+     * schema 1.0.2); without it the marks are written as before and no lookup runs.
+     */
+    private static function hasCreatedColumn(): bool
+    {
+        static $has = null;
+        if ($has === null) {
+            try {
+                $resources = \Magento\Framework\App\ObjectManager::getInstance()->get('Magento\Framework\App\ResourceConnection');
+                $has = $resources->getConnection()->tableColumnExists($resources->getTableName('payneteasy_payments'), 'created');
+            } catch (\Throwable $e) {
+                $has = false;
+            }
+        }
+
+        return $has;
+    }
+
+    /**
+     * A card sale of the order without an answer (a mark without a gateway id): the gateway is
+     * asked for the sale by the order number (a status request without the gateway id). Called
+     * under the lock of the order, for the customer; a signed gateway notification brings the id
+     * of its sale itself.
+     * - A sale of this order that the order does not know yet, of the order amount and currency,
+     *   a sale operation created around the time of the mark, gets the mark; its result is applied
+     *   as usual.
+     * - When the gateway has no other sale of the order and the mark is at least 30 minutes old,
+     *   the marks are removed: the order may be paid again.
+     * - Any other answer (several sales with this number, no answer) leaves the mark.
+     * The merchant gets a note in the order history (the customer is not notified).
+     *
+     * @param Order $order
+     * @return bool TRUE when the marks were removed (the gateway has no sale of the order)
+     */
+    public function resolveLostSale($order)
+    {
+        try {
+            if (!self::hasCreatedColumn()) {
+                return false;
+            }
+            $resources = \Magento\Framework\App\ObjectManager::getInstance()->get('Magento\Framework\App\ResourceConnection');
+            $connection = $resources->getConnection();
+            $table = $resources->getTableName('payneteasy_payments');
+            $orderId = (int) $order->getId();
+            $mark = $connection->fetchRow('SELECT id, created FROM ' . $table . ' WHERE merchant_order_id = ? AND paynet_order_id = 0 ORDER BY id DESC LIMIT 1', [$orderId]);
+            if (!$mark) {
+                return false;
+            }
+
+            // A mark of an earlier version has no time (0). At its first lookup it gets the time of
+            // that lookup, stored minus 10^9 seconds so that it stays known as an old mark: the time
+            // of its lost request is not known, so no sale is attached to it, and the 30 minutes run
+            // from the first lookup. A real time is always above 10^9 (2001).
+            $since = (int) $mark['created'];
+            $legacy = $since < 1000000000;
+            if ($since <= 0) {
+                $since = time();
+                $connection->update($table, ['created' => $since - 1000000000], ['id = ?' => (int) $mark['id']]);
+            } elseif ($legacy) {
+                $since += 1000000000;
+            }
+
+            $storeId = $order->getStoreId();
+            $this->setPaynetApi($this->_scopeConfig, $storeId);
+            $cfg = function ($field) use ($storeId) {
+                return $this->_scopeConfig->getValue(self::PAYMENT_METHOD_PAYNETEASY_XML_PATH . $field, \Magento\Store\Model\ScopeInterface::SCOPE_STORE, $storeId);
+            };
+            $login = (string) $cfg('payment_payneteasy_merchant_login');
+            $testMode = $cfg('payment_payneteasy_test_mode');
+            $data = ['login' => $login, 'client_orderid' => (string) $orderId];
+            $data['control'] = $this->signString($login . $orderId, self::readControlKey($cfg('payment_payneteasy_control_key')));
+            try {
+                $response = (array) $this->paynetApi->status(
+                    $data,
+                    $cfg('payment_payneteasy_payment_method'),
+                    $testMode,
+                    $testMode == true ? $cfg('payment_payneteasy_sandbox_url') : $cfg('payment_payneteasy_live_url'),
+                    $cfg('payment_payneteasy_endpoint_id')
+                );
+            } catch (\Throwable $e) {
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the sale was not looked up (' . get_class($e) . '); order id: ' . $orderId);
+                return false;
+            }
+
+            $field = function ($name) use ($response) {
+                return isset($response[$name]) && is_scalar($response[$name]) ? trim((string) $response[$name]) : '';
+            };
+            if ($field('merchant-order-id') !== (string) $orderId) {
+                return false;
+            }
+
+            $paynetOrderId = $field('paynet-order-id');
+            $known = preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId)
+                && $connection->fetchOne('SELECT id FROM ' . $table . ' WHERE merchant_order_id = ? AND paynet_order_id = ? LIMIT 1', [$orderId, $paynetOrderId]);
+            $payment = $order->getPayment();
+
+            if (preg_match('/^[1-9][0-9]{0,18}$/', $paynetOrderId) && !$known) {
+                // The same order number may belong to another shop on the endpoint or to an old
+                // database: only the sale of the amount and currency of this order, created around
+                // the time of its mark, is taken (the gateway gives the time with its zone)
+                $created = strtotime($field('transaction-date'));
+                if ($legacy || strtolower($field('transaction-type')) !== 'sale' || !$this->isAmountAndCurrencyOfOrder($response, $order)
+                    || !$created || $created < $since - 600 || $created > $since + 3600) {
+                    $this->addLookupNote($order, 'PaynetEasy: the payment ' . $paynetOrderId . ' with the number of this order was found in the gateway, but it is not the sale of the request of this order (operation, amount, currency or time). It was not attached: check the payments in the PaynetEasy merchant interface.');
+                    return false;
+                }
+
+                if ($connection->update($table, ['paynet_order_id' => $paynetOrderId], ['id = ?' => (int) $mark['id'], 'paynet_order_id = ?' => 0]) > 0) {
+                    // The sale has its id now: the result is not unknown any more
+                    $payment->getAdditionalInformation();
+                    $payment->unsAdditionalInformation('payneteasy_unknown_result');
+                    $payment->save();
+                    $this->addLookupNote($order, 'PaynetEasy: the card payment ' . $paynetOrderId . ' of this order, whose request got no answer, was found in the gateway and attached to the order.');
+                }
+                return false;
+            }
+
+            // The only sale of this number is an attempt the order knows (several sales are
+            // answered without an id), or the gateway has no sale of the order
+            $none = $known || ($field('status') === 'error' && $field('error-message') === 'ORDER_NOT_FOUND');
+            if (!$none) {
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the sale was not found by the order number: '
+                    . preg_replace('/[^A-Za-z0-9_ .:-]/', '', substr($field('status') . ' ' . $field('error-message'), 0, 120)) . '; order id: ' . $orderId);
+                return false;
+            }
+            if (time() - $since < 1800) {
+                return false;
+            }
+
+            // The checked mark and older ones: a mark written meanwhile stays
+            $connection->delete($table, ['merchant_order_id = ?' => $orderId, 'paynet_order_id = ?' => 0, 'id <= ?' => (int) $mark['id']]);
+            if (!$connection->fetchOne('SELECT id FROM ' . $table . ' WHERE merchant_order_id = ? AND paynet_order_id = 0 LIMIT 1', [$orderId])) {
+                $payment->getAdditionalInformation();
+                $payment->unsAdditionalInformation('payneteasy_unknown_result');
+                $payment->save();
+            }
+            $this->addLookupNote($order, 'PaynetEasy: the card payment request of this order got no answer, and the gateway has no payment of it. The order can be paid again.');
+
+            return true;
+        } catch (\Throwable $e) {
+            $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > ' . get_class($e) . '; order id: ' . (int) $order->getId());
+        }
+
+        return false;
+    }
+
+    /**
+     * TRUE when the order has the mark of a card sale without an answer
+     *
+     * @param Order $order
+     * @return bool
+     */
+    public function hasLostSaleMark($order)
+    {
+        $resources = \Magento\Framework\App\ObjectManager::getInstance()->get('Magento\Framework\App\ResourceConnection');
+
+        return (bool) $resources->getConnection()->fetchOne(
+            'SELECT id FROM ' . $resources->getTableName('payneteasy_payments') . ' WHERE merchant_order_id = ? AND paynet_order_id = 0 LIMIT 1',
+            [(int) $order->getId()]
+        );
+    }
+
+    /**
+     * A note in the order history for the merchant (the customer is not notified), once per text
+     *
+     * @param Order $order
+     * @param string $text
+     */
+    private function addLookupNote($order, $text)
+    {
+        try {
+            foreach ($order->getStatusHistoryCollection() as $history) {
+                if ((string) $history->getComment() === $text) {
+                    return;
+                }
+            }
+            $order->addCommentToStatusHistory($text)->setIsCustomerNotified(false);
+            $order->save();
+        } catch (\Throwable $e) {
+            $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the note was not saved (' . get_class($e) . '); order id: ' . (int) $order->getId());
         }
     }
 

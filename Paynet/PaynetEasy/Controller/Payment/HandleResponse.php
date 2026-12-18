@@ -186,13 +186,23 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             $payment = $order->getPayment();
             $payneteasy = $payment->getMethodInstance();
 
-            // A signed notification may bring the gateway id of a card sale whose answer was lost
+            // A signed notification may bring the gateway id of a card sale whose answer was lost;
+            // for the customer the gateway is asked for such a sale by the order number
             if ($locked) {
                 try {
                     $payneteasy->adoptCallbackAttempt($order, $this->getRequest()->getParams());
                 } catch (\Throwable $adoptError) {
                     // The status of the order is asked below with what the order has
                     $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the id of the notification was not taken; order id: ' . $orderId);
+                }
+                if ($isCustomer && !$signedCallback && $payneteasy->hasLostSaleMark($order) && $orderLock->allowStatusRequest($orderId)
+                    && $payneteasy->resolveLostSale($order) && !$payneteasy->getPaymentAttempts($order)) {
+                    // The gateway has no sale of the only attempt: the payment did not start. The order
+                    // is cancelled and the cart restored as after a refusal, the customer may pay again
+                    $this->cancelUnpaidOrder($order);
+                    $this->messageManager->addErrorMessage(__('The payment could not be started. Please try again or use another payment method.'));
+
+                    return $this->resultRedirectFactory->create()->setPath('checkout/cart');
                 }
             }
 
@@ -446,6 +456,30 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
      *
      * @return void
      */
+    /**
+     * Cancels an unpaid order whose card sale the gateway does not have (also a new order: a sale
+     * without an answer leaves it new) and restores the cart of its customer
+     *
+     * @param Order $order
+     */
+    private function cancelUnpaidOrder($order)
+    {
+        if (!in_array($order->getState(), [Order::STATE_NEW, Order::STATE_PENDING_PAYMENT], true) || (float) $order->getTotalPaid() > 0) {
+            return;
+        }
+
+        if ($order->canCancel()) {
+            $order->cancel();
+            $order->addCommentToStatusHistory(__('PaynetEasy: the payment did not start, the order is canceled.'));
+            $this->orderRepository->save($order);
+        }
+
+        $lastOrder = $this->checkoutSession->getLastRealOrder();
+        if ($lastOrder && $lastOrder->getId() == $order->getId()) {
+            $this->checkoutSession->restoreQuote();
+        }
+    }
+
     private function cancelDeclinedOrder($order)
     {
         // Only an unpaid order that waits for payment is canceled, and only once:

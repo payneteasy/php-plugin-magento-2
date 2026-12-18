@@ -162,6 +162,11 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
              */
             $payneteasy = $order->getPayment()->getMethodInstance();
 
+            // A card sale without an answer: the gateway is asked for it by the order number
+            if ($locked && $payneteasy->hasLostSaleMark($order) && $orderLock->allowStatusRequest($orderId)) {
+                $payneteasy->resolveLostSale($order);
+            }
+
             // A repeated request does not start a second sale while an earlier
             // attempt is approved or still processing: the customer goes on with it.
             if (!$locked || $this->hasActiveAttempt($payneteasy, $order, $orderLock)) {

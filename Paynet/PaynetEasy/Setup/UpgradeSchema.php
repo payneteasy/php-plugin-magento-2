@@ -24,6 +24,18 @@ class UpgradeSchema implements UpgradeSchemaInterface
             ]);
         }
 
+        // The time of the mark of a card sale without an answer (0: a mark of an earlier version)
+        if (version_compare($context->getVersion(), '1.0.2', '<') && $setup->getConnection()->isTableExists($tableName)
+            && !$setup->getConnection()->tableColumnExists($tableName, 'created')) {
+            $setup->getConnection()->addColumn($tableName, 'created', [
+                'type' => Table::TYPE_INTEGER,
+                'unsigned' => true,
+                'nullable' => false,
+                'default' => 0,
+                'comment' => 'Time of the mark of a card sale without an answer',
+            ]);
+        }
+
         $setup->endSetup();
     }
 }

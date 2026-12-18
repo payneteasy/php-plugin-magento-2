@@ -44,6 +44,13 @@ class InstallSchema implements InstallSchemaInterface
                     ['nullable' => false],
                     'MerchantOrderId'
                 )
+                ->addColumn(
+                    'created',
+                    Table::TYPE_INTEGER,
+                    null,
+                    ['unsigned' => true, 'nullable' => false, 'default' => 0],
+                    'Time of the mark of a card sale without an answer'
+                )
                 //Set comment for magetop_blog table
                 ->setComment('Paynet orders')
                 //Set option for magetop_blog table

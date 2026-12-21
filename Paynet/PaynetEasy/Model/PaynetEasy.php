@@ -934,6 +934,7 @@ class PaynetEasy extends AbstractMethod
         // an approved attempt wins, then a processing one, otherwise the latest.
         $latest = null;
         $processing = null;
+        $reversed = null;
         $unknown = false;
 
         foreach ($this->getPaymentAttempts($order) as $paynet_order_id) {
@@ -978,6 +979,16 @@ class PaynetEasy extends AbstractMethod
             // The attempt this answer belongs to
             $response['attempt-paynet-order-id'] = $paynet_order_id;
 
+            // An approved return of the money (a refund or a chargeback made at the gateway) is the
+            // last operation of the sale: it is not a payment of the order
+            if (trim($response['status']) == 'approved'
+                && in_array(strtolower(trim((string) ($response['transaction-type'] ?? ''))), ['reversal', 'chargeback'], true)) {
+                $response['status'] = 'reversed';
+                // Kept before a decline of another attempt: the merchant has to check the returned money
+                $reversed = $reversed ?? $response;
+                continue;
+            }
+
             if (trim($response['status']) == 'approved') {
                 if ($this->isAmountAndCurrencyOfOrder($response, $order)) {
                     return $response;
@@ -1003,8 +1014,15 @@ class PaynetEasy extends AbstractMethod
         }
 
         // An attempt that did not tell its status may be the paid one
-        if ($latest === null || $unknown) {
+        if ($unknown || ($latest === null && $reversed === null)) {
             throw new LocalizedException(__('No information about payment status.'));
+        }
+
+        // A returned payment comes before a decline of another attempt (not before an answer whose
+        // status is not final: that attempt may still be paid)
+        if ($reversed !== null
+            && ($latest === null || in_array(trim((string) $latest['status']), ['declined', 'error', 'filtered'], true))) {
+            return $reversed;
         }
 
         return $latest;

@@ -252,6 +252,28 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                 ],
             ]);
 
+            // A gateway notification reports a final result: while the status of the payment at the
+            // gateway is not final yet, it is answered with an error, so the gateway repeats it
+            if ($signedCallback && !in_array($status, ['approved', 'declined', 'error', 'filtered', 'reversed'], true)) {
+                throw new LocalizedException(__('Payment status is not final yet.'));
+            }
+
+            if ($status === 'reversed') {
+                // The money of the payment was returned at the gateway (a refund or a chargeback):
+                // the order is not marked as paid. The merchant is told once about an unpaid order.
+                if (!$alreadyPaid && !$payment->getAdditionalInformation('payneteasy_reversal_noted')) {
+                    $order->addCommentToStatusHistory(__(
+                        'PaynetEasy: all or part of the money of the payment %1 was returned at the gateway (refund or chargeback). The order is not marked as paid: check the payment in the PaynetEasy account.',
+                        (string) ($response['attempt-paynet-order-id'] ?? '')
+                    ))->save();
+                    $payment->setAdditionalInformation('payneteasy_reversal_noted', 1);
+                    $payment->save();
+                }
+                // A final answer: the gateway notification is processed, it is not repeated
+                $finalAnswer = true;
+                throw new LocalizedException(__('Payment status is not Approved.'));
+            }
+
             if (in_array($status, ['declined', 'error', 'filtered'], true)) {
                 // Only the customer of the order may cancel it: other requests change nothing
                 if ($isCustomer) {

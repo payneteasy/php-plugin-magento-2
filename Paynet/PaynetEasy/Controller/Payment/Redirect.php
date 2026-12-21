@@ -291,6 +291,7 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
             return true;
         }
 
-        return in_array(trim($response['status']), ['approved', 'processing'], true);
+        // The money of a reversed attempt was returned: no new sale until the shop has checked it
+        return in_array(trim($response['status']), ['approved', 'processing', 'reversed'], true);
     }
 }

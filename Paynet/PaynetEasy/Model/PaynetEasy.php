@@ -388,6 +388,21 @@ class PaynetEasy extends AbstractMethod
         $tableName = $_resources->getTableName('payneteasy_payments');
         // The gateway did not accept the sale: nothing to remember, the order is not paid this way
         if (empty($response['paynet-order-id'])) {
+            $type = isset($response['type']) && is_string($response['type']) ? trim($response['type']) : '';
+            // Only a refusal of the gateway says that no sale was made. Any other answer without
+            // an id (a page of a proxy, an unexpected type) may hide an approved card sale: the
+            // mark is kept, no new sale is sent and the order is not canceled.
+            if ($markerId && !in_array($type, ['error', 'validation-error'], true)) {
+                try {
+                    $order->addCommentToStatusHistory(__('PaynetEasy: the answer to the card payment request has no payment id. The payment may have been made: check it in the PaynetEasy merchant interface before any action with the order.'));
+                    $order->save();
+                } catch (\Throwable $noteError) {
+                    // The mark is the record; the note is for the merchant only
+                }
+                $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the answer to the sale has no id, the result is not known; order id: ' . $orderId
+                    . '; type: ' . preg_replace('/[^A-Za-z0-9_-]/', '', substr($type, 0, 40)));
+                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+            }
             if ($markerId) {
                 $this->removeSaleMarker($order, $markerId);
             }

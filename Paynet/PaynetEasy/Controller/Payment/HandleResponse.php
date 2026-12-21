@@ -168,9 +168,10 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
             $signedCallback = !$isCustomer && $payneteasy->isSignedCallback($order, $this->getRequest()->getParams());
 
             // Anyone can open this address: a request that is neither from the customer of the
-            // order nor a signed gateway notification is limited per client address before it
-            // waits for the lock of the order or asks the gateway
-            if (!$isCustomer && !$signedCallback && !$orderLock->allowClientRequest()) {
+            // order nor a signed gateway notification does not wait for the lock of the order and
+            // does not ask the gateway, so it can not use up the status requests of the order.
+            // It is told nothing about the order anyway.
+            if (!$isCustomer && !$signedCallback) {
                 $outsider = $this->resultRedirectFactory->create();
                 $outsider->setPath('');
 

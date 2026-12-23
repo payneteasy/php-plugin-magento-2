@@ -6,7 +6,6 @@ use Exception,
     Magento\Framework\App\Action\Action,
     Magento\Framework\App\Action\Context,
     Magento\Framework\Controller\Result\JsonFactory,
-    Magento\Framework\Exception\LocalizedException,
     Magento\Framework\Message\ManagerInterface,
     Magento\Sales\Api\OrderRepositoryInterface,
     Magento\Sales\Model\Order,
@@ -16,6 +15,7 @@ use Exception,
     Magento\Framework\App\RequestInterface,
     Magento\Framework\Data\Form\FormKey\Validator as FormKeyValidator,
     Paynet\PaynetEasy\Model\PaynetEasy,
+    Paynet\PaynetEasy\Model\CustomerMessageException,
     Paynet\PaynetEasy\Model\OrderLock,
     Paynet\PaynetEasy\Helper\PaynetEasyLogger;
 
@@ -204,7 +204,9 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
           
             // The cart is given back only if no sale may have been made: with an unknown result the
             // customer must not place the order again
-            $saleMayExist = $saleStarted || $order->getPayment()->getAdditionalInformation('payneteasy_unknown_result');
+            $saleMayExist = $saleStarted
+                || ($e instanceof CustomerMessageException && $e->isResultUnknown())
+                || $order->getPayment()->getAdditionalInformation('payneteasy_unknown_result');
             if (!$saleMayExist) {
                 try {
                     $saleMayExist = (bool) array_filter($order->getPayment()->getMethodInstance()->getPaymentAttempts($order), function ($id) {
@@ -245,13 +247,16 @@ class Redirect extends Action implements HttpPostActionInterface, CsrfAwareActio
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > order ' . $orderId . ' was not canceled: ' . $cancelError->getMessage());
             }
 
-            // Only a message meant for the customer is shown, never a technical one
+            // Only a fixed text of this module is shown, never the text of another exception
+            // (of Magento or of another module, which may be technical).
             // A sale may exist: the customer is not told to try again, whatever failed afterwards
-            $this->messageManager->addErrorMessage($e instanceof LocalizedException
-                ? $e->getMessage()
-                : ($saleMayExist
-                    ? __('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.')
-                    : __('The payment could not be started. Please try again or use another payment method.')));
+            if ($e instanceof CustomerMessageException && ($e->isResultUnknown() || !$saleMayExist)) {
+                $this->messageManager->addErrorMessage($e->getMessage());
+            } else {
+                $this->messageManager->addErrorMessage($saleMayExist
+                    ? __(CustomerMessageException::RESULT_UNKNOWN)
+                    : __(CustomerMessageException::NOT_STARTED));
+            }
 
             // The request comes from the checkout script, which expects an address to open
             return $this->jsonFactory->create()->setData([

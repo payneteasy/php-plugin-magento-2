@@ -351,9 +351,10 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
                     $result = $this->resultFactory->create(ResultFactory::TYPE_RAW);
                     $result->setContents($response['html']);
                 } else {
-                    // The payment is not finished yet: the page asks again in a few seconds
+                    // The payment is not finished yet: the page asks again in a few seconds,
+                    // a limited number of times
                     $result = $this->resultFactory->create(ResultFactory::TYPE_RAW);
-                    $result->setContents($this->getWaitPage($payneteasy->getCustomerReturnUrl($order)));
+                    $result->setContents($this->getWaitPage($payneteasy->getCustomerReturnUrl($order), $this->getWaitCount()));
                 }
             }
         } catch (\Throwable $e) {
@@ -451,21 +452,51 @@ class HandleResponse extends Action implements CsrfAwareActionInterface
 
 
     /**
-     * Page for a payment that is still processing: it opens the result address again.
+     * The wait page opens the result address again every WAIT_SECONDS seconds, at most
+     * WAIT_LIMIT times (two minutes): each opening may ask the gateway for the status of
+     * the payment. A payment still not final after that is settled by the gateway
+     * notification or by the store; the customer is told not to pay again.
+     */
+    private const WAIT_SECONDS = 10;
+    private const WAIT_LIMIT = 12;
+
+    /**
+     * How many times the wait page has been opened again (the counter of its address).
+     *
+     * @return int
+     */
+    private function getWaitCount()
+    {
+        $count = $this->getRequest()->getParam('wait');
+        if (!is_scalar($count) || !ctype_digit((string) $count)) {
+            return 0;
+        }
+
+        return min((int) $count, self::WAIT_LIMIT);
+    }
+
+    /**
+     * Page for a payment that is still processing: it opens the result address again,
+     * until the limit is reached; then it only tells that the result is not known yet.
      *
      * @param string $url
+     * @param int $count Times the page has been opened again
      *
      * @return string
      */
-    private function getWaitPage($url)
+    private function getWaitPage($url, $count)
     {
-        $url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
-        $text = htmlspecialchars((string) __('Please wait, your payment is being processed.'), ENT_QUOTES, 'UTF-8');
+        $final = $count >= self::WAIT_LIMIT;
+        // The counter goes with the address; a manual check after the limit keeps it at the limit
+        $url = htmlspecialchars($url . '&wait=' . min($count + 1, self::WAIT_LIMIT), ENT_QUOTES, 'UTF-8');
+        $text = htmlspecialchars((string) ($final
+            ? __('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.')
+            : __('Please wait, your payment is being processed. Please do not pay for the order again.')), ENT_QUOTES, 'UTF-8');
         $link = htmlspecialchars((string) __('Check the result'), ENT_QUOTES, 'UTF-8');
 
         return '<!DOCTYPE html><html><head><meta charset="utf-8">'
             . '<meta name="robots" content="noindex">'
-            . '<meta http-equiv="refresh" content="5;url=' . $url . '">'
+            . ($final ? '' : '<meta http-equiv="refresh" content="' . self::WAIT_SECONDS . ';url=' . $url . '">')
             . '<title>' . $text . '</title></head>'
             . '<body><p>' . $text . '</p><p><a href="' . $url . '">' . $link . '</a></p></body></html>';
     }

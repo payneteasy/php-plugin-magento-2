@@ -215,7 +215,9 @@ class PaynetEasy extends AbstractMethod
      */
     public function initialize($paymentAction, $stateObject)
     {
-        $stateObject->setStatus('new');
+        // The status of the state "pending payment" (there is no status "new"): the same
+        // state and status the start of the payment gives the order
+        $stateObject->setStatus(Order::STATE_PENDING_PAYMENT);
         $stateObject->setState(Order::STATE_PENDING_PAYMENT);
         $stateObject->setIsNotified(false);
 
@@ -228,7 +230,7 @@ class PaynetEasy extends AbstractMethod
      *
      * @param Order $order Order object
      * @return string Returns checkout URL string.
-     * @throws LocalizedException Throws exception when failed to get payment URL.
+     * @throws CustomerMessageException When the sale was not made or its result is not known (a fixed text for the customer).
      */
     public function getCheckoutRedirect($order)
     {
@@ -349,7 +351,7 @@ class PaynetEasy extends AbstractMethod
                     $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the mark of the sale was not removed; order id: ' . $orderId);
                 }
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the sale request did not leave; order id: ' . $orderId . '; ' . $e->getMessage());
-                throw new LocalizedException(__('The payment could not be started. Please try again or use another payment method.'));
+                throw CustomerMessageException::notStarted();
             } catch (\Throwable $e) {
                 // No usable answer to the card sale: the card may have been charged. The marker
                 // is kept: no new sale is sent and the order is not canceled; a signed gateway
@@ -361,7 +363,7 @@ class PaynetEasy extends AbstractMethod
                     // The mark is the record; the note is for the merchant only
                 }
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > no answer to the sale, the result is not known; order id: ' . $orderId . '; ' . $e->getMessage());
-                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+                throw CustomerMessageException::resultUnknown();
             }
         } else {
             $markerId = 0;
@@ -401,12 +403,12 @@ class PaynetEasy extends AbstractMethod
                 }
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the answer to the sale has no id, the result is not known; order id: ' . $orderId
                     . '; type: ' . preg_replace('/[^A-Za-z0-9_-]/', '', substr($type, 0, 40)));
-                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+                throw CustomerMessageException::resultUnknown();
             }
             if ($markerId) {
                 $this->removeSaleMarker($order, $markerId);
             }
-            throw new LocalizedException(__('The payment could not be started. Please try again or use another payment method.'));
+            throw CustomerMessageException::notStarted();
         }
 
         if ($markerId) {
@@ -416,7 +418,7 @@ class PaynetEasy extends AbstractMethod
             } catch (\Throwable $updateError) {
                 // The sale exists, its id is not saved: the result is not known, a signed notification can bring the id
                 $this->paynetEasyLogger->log($this, 'error', __FUNCTION__ . ' > the id of the sale was not saved; order id: ' . $orderId);
-                throw new LocalizedException(__('The result of the payment is not known yet. Please do not pay again: contact the store, which will check the payment.'));
+                throw CustomerMessageException::resultUnknown();
             }
             try {
                 $payment->unsAdditionalInformation('payneteasy_unknown_result');

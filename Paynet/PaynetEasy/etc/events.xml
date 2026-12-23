@@ -1,6 +1,11 @@
 <?xml version="1.0"?>
 <config xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="urn:magento:framework:Event/etc/events.xsd">
+    <!-- The save of an order notes that its refund is due -->
     <event name="sales_order_save_after">
         <observer name="on_status_change" instance="Paynet\PaynetEasy\Observer\StatusChange"/>
+    </event>
+    <!-- The refund request is sent only after the save of the order is committed -->
+    <event name="sales_order_save_commit_after">
+        <observer name="payneteasy_send_refund" instance="Paynet\PaynetEasy\Observer\StatusChange"/>
     </event>
 </config>

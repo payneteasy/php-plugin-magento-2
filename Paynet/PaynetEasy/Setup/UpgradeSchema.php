@@ -36,6 +36,14 @@ class UpgradeSchema implements UpgradeSchemaInterface
             ]);
         }
 
+        // The attempts of an order are looked up by merchant_order_id (and paynet_order_id)
+        if (version_compare($context->getVersion(), '1.0.3', '<') && $setup->getConnection()->isTableExists($tableName)) {
+            $indexName = $setup->getIdxName($tableName, ['merchant_order_id', 'paynet_order_id']);
+            if (!array_key_exists(strtoupper($indexName), array_change_key_case($setup->getConnection()->getIndexList($tableName), CASE_UPPER))) {
+                $setup->getConnection()->addIndex($tableName, $indexName, ['merchant_order_id', 'paynet_order_id']);
+            }
+        }
+
         $setup->endSetup();
     }
 }

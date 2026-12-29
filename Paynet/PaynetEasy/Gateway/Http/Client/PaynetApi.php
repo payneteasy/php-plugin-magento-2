@@ -12,6 +12,24 @@ class PaynetApi extends Api
     protected $integration_method = ''; // direct & form
     protected $type = ''; // live & sandbox
 
+    /**
+     * Total timeout of the sale and sale-form requests, seconds. Below the 60 seconds of a usual
+     * web server timeout, so the customer gets the module's answer instead of a 504 page. A sale
+     * that timed out goes the way of a lost answer (the mark stays, the result is not known).
+     */
+    const SALE_TIMEOUT = 40;
+
+    /**
+     * Total timeout of the status request, seconds. It is also sent before a new sale, in the
+     * same customer request.
+     */
+    const STATUS_TIMEOUT = 20;
+
+    /**
+     * Total timeout of other requests (refund), seconds
+     */
+    const DEFAULT_TIMEOUT = 60;
+
     public function __construct($login, $password, $endpoint, $integration_method, $type) {
         $this->login = $login;
         $this->password = $password;
@@ -52,15 +70,15 @@ class PaynetApi extends Api
 
         curl_setopt_array($curl, array
         (
-            CURLOPT_HEADER         => 0,
+            CURLOPT_HEADER         => false,
             CURLOPT_USERAGENT      => 'Payneteasy-Client/1.0',
             CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_SSL_VERIFYPEER => true,
             CURLOPT_PROTOCOLS      => CURLPROTO_HTTPS,
             CURLOPT_CONNECTTIMEOUT => 10,
-            CURLOPT_TIMEOUT        => 60,
-            CURLOPT_POST           => 1,
-            CURLOPT_RETURNTRANSFER => 1
+            CURLOPT_TIMEOUT        => $this->requestTimeout($action),
+            CURLOPT_POST           => true,
+            CURLOPT_RETURNTRANSFER => true
         ));
 
         curl_setopt($curl, CURLOPT_POSTFIELDS, http_build_query($data));
@@ -114,6 +132,24 @@ class PaynetApi extends Api
             return is_string($value) ? trim($value) : $value;
         }, $responseFields);
 
+    }
+
+    /**
+     * Total timeout of the request to the gateway method
+     *
+     * @param string $action Gateway method with the endpoint ("sale/123")
+     *
+     * @return int Seconds
+     */
+    protected function requestTimeout($action)
+    {
+        $method = strstr((string) $action, '/', true);
+
+        if ($method === 'sale' || $method === 'sale-form') {
+            return self::SALE_TIMEOUT;
+        }
+
+        return $method === 'status' ? self::STATUS_TIMEOUT : self::DEFAULT_TIMEOUT;
     }
 
     protected function parseHeadersToArray($rawHeaders)
